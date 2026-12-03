@@ -1,5 +1,13 @@
-import { GoogleGenerativeAI } from '@google/generative-ai';
 import { JeopardyGame, Round, Category, Question, SourceFile } from '@/types/jeopardy';
+import {
+  getGeminiApiKey,
+  resolveAIClient,
+  generateStructuredRoundJson,
+  isAuthOrConfigError,
+  formatAIError,
+} from '@/lib/aiService';
+
+export { getGeminiApiKey };
 
 interface GenerateOptions {
   irishText: string;
@@ -12,6 +20,22 @@ interface GenerateOptions {
   customInstructions?: string;
   allowFallback?: boolean;
   onProgress?: (stage: string) => void;
+}
+
+export class AIGenerationError extends Error {
+  statusCode: number;
+  category: 'auth' | 'rate_limit' | 'timeout' | 'parse' | 'unknown';
+
+  constructor(
+    message: string,
+    statusCode = 500,
+    category: 'auth' | 'rate_limit' | 'timeout' | 'parse' | 'unknown' = 'unknown'
+  ) {
+    super(message);
+    this.name = 'AIGenerationError';
+    this.statusCode = statusCode;
+    this.category = category;
+  }
 }
 
 export function inferSubject(title = '', instructions = '', text = ''): string {
@@ -57,81 +81,12 @@ export function inferSubject(title = '', instructions = '', text = ''): string {
   return 'General Curriculum / Curaclam Ginearálta';
 }
 
-export function getGeminiApiKey(customKey?: string): string {
-  if (customKey === 'SKIP_GEMINI') return '';
-  const key =
-    customKey ||
-    process.env.GEMINI_API_KEY ||
-    process.env.GOOGLE_API_KEY ||
-    process.env.GOOGLE_GENAI_API_KEY ||
-    process.env.GEMINI_API ||
-    '';
-  return key.trim();
-}
-
-// Sleep helper for backoff
+// Sleep helper for gentle request staggering
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-// Detect transient errors eligible for retry with backoff (503, 504, 429, overload, network)
-function isRetryableGeminiError(errorMsg: string): boolean {
-  const lower = errorMsg.toLowerCase();
-  return (
-    lower.includes('503') ||
-    lower.includes('504') ||
-    lower.includes('429') ||
-    lower.includes('overloaded') ||
-    lower.includes('resource has been exhausted') ||
-    lower.includes('temporarily unavailable') ||
-    lower.includes('service unavailable') ||
-    lower.includes('gateway timeout') ||
-    lower.includes('deadline exceeded') ||
-    lower.includes('fetch failed') ||
-    lower.includes('econnreset') ||
-    lower.includes('etimedout')
-  );
-}
-
-// Dynamically discover supported models directly from Google AI API
-async function discoverSupportedModels(apiKey: string): Promise<string[]> {
-  try {
-    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`);
-    if (res.ok) {
-      const data = await res.json();
-      const models = data.models || [];
-      const supported = models
-        .filter((m: { supportedGenerationMethods?: string[] }) =>
-          m.supportedGenerationMethods?.includes('generateContent')
-        )
-        .map((m: { name: string }) => m.name.replace(/^models\//, ''));
-
-      if (supported.length > 0) {
-        console.log('Google AI Studio returned available models:', supported);
-        // Sort to prioritize fast flash models
-        return supported.sort((a: string, b: string) => {
-          if (a.includes('flash') && !b.includes('flash')) return -1;
-          if (!a.includes('flash') && b.includes('flash')) return 1;
-          return 0;
-        });
-      }
-    }
-  } catch (err) {
-    console.warn('Could not query dynamic ModelService:', err);
-  }
-
-  // Fallback candidate list if discovery endpoint is blocked
-  return [
-    'gemini-2.0-flash',
-    'gemini-1.5-flash',
-    'gemini-2.5-flash',
-    'gemini-1.5-flash-8b',
-    'gemini-1.5-pro'
-  ];
-}
-
 export async function generateBilingualJeopardy(options: GenerateOptions): Promise<JeopardyGame> {
-  const apiKey = getGeminiApiKey(options.apiKey);
   const roundsCount = Math.min(Math.max(options.roundsCount || 3, 1), 3);
   const userTitle = options.gameTitle?.trim() || '';
   const userDescription = options.gameDescription?.trim() || '';
@@ -143,9 +98,27 @@ export async function generateBilingualJeopardy(options: GenerateOptions): Promi
   const titlePrompt = userTitle || 'Bilingual Jeopardy / Jeopardy Dátheangach';
   const detectedSubject = inferSubject(userTitle, customInstructions, `${irishText} ${englishText}`);
 
-  if (!apiKey) {
-    if (options.apiKey === 'SKIP_GEMINI' || options.allowFallback) {
-      console.warn('Gemini API key not found. Using intelligent curriculum template generator.');
+  if (options.apiKey === 'SKIP_GEMINI') {
+    return generateSmartTemplateGame(
+      titlePrompt,
+      userDescription,
+      detectedSubject,
+      roundsCount,
+      customInstructions,
+      options.irishText,
+      options.englishText,
+      options.sourceFiles || []
+    );
+  }
+
+  const resolved = resolveAIClient(options.apiKey);
+
+  if (!resolved.ai) {
+    if (resolved.configError) {
+      throw new AIGenerationError(resolved.configError, 401, 'auth');
+    }
+    if (options.allowFallback) {
+      console.warn('[AI Service] No AI credentials configured. Using intelligent curriculum template generator.');
       return generateSmartTemplateGame(
         titlePrompt,
         userDescription,
@@ -157,12 +130,14 @@ export async function generateBilingualJeopardy(options: GenerateOptions): Promi
         options.sourceFiles || []
       );
     }
-    throw new Error(
-      'No Gemini API Key provided. Please paste your Google AI Studio API key in the Teacher Factfile AI Studio (or set GEMINI_API_KEY in Vercel).'
+    throw new AIGenerationError(
+      'No AI credentials found. Configure GOOGLE_CREDENTIALS + GOOGLE_CLOUD_PROJECT (Vertex AI) or GEMINI_API_KEY in Vercel, or paste a personal API key in the Teacher Factfile AI Studio.',
+      401,
+      'auth'
     );
   }
 
-  const genAI = new GoogleGenerativeAI(apiKey);
+  const ai = resolved.ai;
 
   // ── Build a focused single-round prompt ──────────────────────────────────
   const buildRoundPrompt = (roundIndex: number) => {
@@ -286,74 +261,22 @@ REQUIRED JSON FORMAT (output ONLY valid JSON, no markdown):
     };
   };
 
-  // ── Attempt a single round with model fallback + retries ─────────────────
-  const PRIMARY_MODELS = ['gemini-2.0-flash', 'gemini-1.5-flash', 'gemini-1.5-flash-8b', 'gemini-1.5-pro'];
-  const PER_CALL_TIMEOUT_MS = 24000; // 24s per round call (runs concurrently so total time is ~12-20s)
-  const MAX_RETRIES = 1;
-
-  const generateOneRound = async (roundIndex: number): Promise<ReturnType<typeof normalizeRound>> => {
-    const prompt = buildRoundPrompt(roundIndex);
-    let lastErr: Error | null = null;
-
-    for (const modelName of PRIMARY_MODELS) {
-      for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-        try {
-          console.log(`[Gemini] Round ${roundIndex + 1} — ${modelName} attempt ${attempt + 1}`);
-          options.onProgress?.(`Round ${roundIndex + 1}: contacting Gemini (${modelName})...`);
-
-          const model = genAI.getGenerativeModel({
-            model: modelName,
-            generationConfig: {
-              temperature: 0.25,
-              responseMimeType: 'application/json',
-              maxOutputTokens: 4096,
-            },
-          });
-
-          const result = await Promise.race([
-            model.generateContent(prompt),
-            new Promise<never>((_, reject) =>
-              setTimeout(() => reject(new Error('Round timed out after 24s')), PER_CALL_TIMEOUT_MS)
-            ),
-          ]);
-
-          const text = result.response.text().trim();
-          const cleanJson = text.startsWith('```')
-            ? text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '')
-            : text;
-
-          const parsed = JSON.parse(cleanJson) as Record<string, unknown>;
-          const normalized = normalizeRound(parsed, roundIndex);
-          console.log(`[Gemini] Round ${roundIndex + 1} OK — ${normalized.categories.length} categories`);
-          return normalized;
-        } catch (err) {
-          lastErr = err as Error;
-          const msg = lastErr.message || '';
-          console.warn(`[Gemini] Round ${roundIndex + 1} ${modelName} attempt ${attempt + 1} failed:`, msg);
-
-          if (msg.includes('API_KEY_SERVICE_BLOCKED')) {
-            throw new Error('Google Generative Language API is blocked on this key (API_KEY_SERVICE_BLOCKED).');
-          }
-          if (msg.includes('404') || msg.includes('not found') || msg.includes('not supported')) {
-            break; // Try next model
-          }
-          if (isRetryableGeminiError(msg) && attempt < MAX_RETRIES) {
-            const backoffMs = 1200 + Math.random() * 800;
-            await sleep(backoffMs);
-            continue;
-          }
-          break;
-        }
-      }
-    }
-    throw lastErr || new Error(`All models failed for round ${roundIndex + 1}`);
-  };
-
-  // ── Main generation: parallel round requests (each call is focused on 1 round) ──
+  // ── Main generation: staggered parallel round requests via aiService ──────
   try {
-    options.onProgress?.(`Generating ${roundsCount} rounds in parallel with Gemini...`);
+    options.onProgress?.(`Generating ${roundsCount} rounds via ${resolved.mode}...`);
     const rounds = await Promise.all(
-      Array.from({ length: roundsCount }, (_, i) => generateOneRound(i))
+      Array.from({ length: roundsCount }, async (_, i) => {
+        if (i > 0) await sleep(i * 200);
+        const parsed = await generateStructuredRoundJson(
+          ai,
+          buildRoundPrompt(i),
+          i,
+          options.onProgress
+        );
+        const normalized = normalizeRound(parsed, i);
+        console.log(`[AI Service] Round ${i + 1} OK — ${normalized.categories.length} categories`);
+        return normalized;
+      })
     );
 
     const finalTitle = userTitle || titlePrompt;
@@ -370,23 +293,15 @@ REQUIRED JSON FORMAT (output ONLY valid JSON, no markdown):
       rounds,
     };
   } catch (err) {
-    const errMsg = (err as Error).message || '';
-    console.warn('[Gemini] Round-by-round generation failed:', errMsg);
+    const formatted = formatAIError(err);
+    console.warn('[AI Service] Round-by-round generation failed:', formatted.message);
 
-    // If it's an API key or auth issue, NEVER silently swallow it with a broken fallback!
-    if (
-      errMsg.includes('API_KEY') ||
-      errMsg.includes('blocked') ||
-      errMsg.includes('403') ||
-      errMsg.includes('401') ||
-      errMsg.includes('unauthorized') ||
-      errMsg.includes('No Gemini API') ||
-      !options.allowFallback
-    ) {
-      throw err;
+    // Never silently swallow auth/config errors or when fallback is disabled
+    if (isAuthOrConfigError(err) || !options.allowFallback) {
+      throw new AIGenerationError(formatted.message, formatted.statusCode, formatted.category);
     }
 
-    console.warn('[Gemini] Falling back to Curriculum Engine template.');
+    console.warn('[AI Service] Falling back to Curriculum Engine template.');
     const fallbackGame = generateSmartTemplateGame(
       titlePrompt,
       userDescription,

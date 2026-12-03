@@ -161,15 +161,24 @@ The CPU (Central Processing Unit) is the computer's brain. It executes instructi
       const data = await res.json();
       if (data.ok) {
         const modelNames = (data.models || []).map((m: { name: string }) => m.name);
-        setKeyTestStatus({
-          ok: true,
-          message: `Connected! Google returned ${modelNames.length} supported models: ${modelNames.slice(0, 3).join(', ')}...`,
-          models: modelNames,
-        });
+        if (data.mode === 'vertex-credentials' || data.mode === 'vertex-adc') {
+          const identity = [data.project, data.location, data.clientEmail].filter(Boolean).join(' • ');
+          setKeyTestStatus({
+            ok: true,
+            message: `Connected via Vertex AI (${identity}) — ${modelNames[0] || 'gemini-2.5-flash'} ready!`,
+            models: modelNames,
+          });
+        } else {
+          setKeyTestStatus({
+            ok: true,
+            message: `Connected via Gemini API Key! ${modelNames.length} supported models: ${modelNames.slice(0, 3).join(', ')}...`,
+            models: modelNames,
+          });
+        }
       } else {
         setKeyTestStatus({
           ok: false,
-          message: data.error || 'Key check failed',
+          message: data.error || 'AI connection check failed',
         });
       }
     } catch (e) {
@@ -221,8 +230,26 @@ The CPU (Central Processing Unit) is the computer's brain. It executes instructi
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
         const status = res.status;
-        const msg = errData.error || (status === 504 ? 'Gateway Timeout (504): Gemini generation exceeded proxy limit' : status === 503 ? 'Service Unavailable (503): Gemini model is temporarily overloaded' : `Server responded with status ${status}`);
-        if (status === 503 || status === 504 || msg.includes('503') || msg.includes('504') || msg.toLowerCase().includes('timeout') || msg.toLowerCase().includes('overloaded')) {
+        const msg =
+          errData.error ||
+          (status === 504
+            ? 'Gateway Timeout (504): AI generation exceeded proxy limit'
+            : status === 503
+            ? 'Service Unavailable (503): Gemini model is temporarily overloaded'
+            : status === 429
+            ? 'Rate Limit Reached (429): Too many requests to Gemini/Vertex AI'
+            : `Server responded with status ${status}`);
+        if (
+          status === 429 ||
+          status === 503 ||
+          status === 504 ||
+          msg.includes('429') ||
+          msg.includes('503') ||
+          msg.includes('504') ||
+          msg.toLowerCase().includes('timeout') ||
+          msg.toLowerCase().includes('overloaded') ||
+          msg.toLowerCase().includes('quota')
+        ) {
           setIsTimeoutOrOverloadError(true);
         }
         throw new Error(msg);
@@ -244,10 +271,27 @@ The CPU (Central Processing Unit) is the computer's brain. It executes instructi
     } catch (err) {
       console.error(err);
       const errMsg = (err as Error).message || '';
-      if (errMsg.includes('503') || errMsg.includes('504') || errMsg.toLowerCase().includes('timeout') || errMsg.toLowerCase().includes('overloaded')) {
+      if (
+        errMsg.includes('429') ||
+        errMsg.includes('503') ||
+        errMsg.includes('504') ||
+        errMsg.toLowerCase().includes('timeout') ||
+        errMsg.toLowerCase().includes('overloaded') ||
+        errMsg.toLowerCase().includes('quota')
+      ) {
         setIsTimeoutOrOverloadError(true);
       }
-      if (errMsg.includes('API_KEY') || errMsg.includes('blocked') || errMsg.includes('key') || errMsg.includes('403') || errMsg.includes('unauthorized')) {
+      if (
+        errMsg.includes('API_KEY') ||
+        errMsg.includes('GOOGLE_CREDENTIALS') ||
+        errMsg.includes('Authentication') ||
+        errMsg.includes('credentials') ||
+        errMsg.includes('blocked') ||
+        errMsg.includes('key') ||
+        errMsg.includes('401') ||
+        errMsg.includes('403') ||
+        errMsg.includes('unauthorized')
+      ) {
         setShowApiKeyInput(true);
       }
       setError(errMsg);
@@ -602,7 +646,7 @@ The CPU (Central Processing Unit) is the computer's brain. It executes instructi
               className="flex items-center gap-1.5 text-blue-300/80 hover:text-white"
             >
               <Key className="w-3.5 h-3.5 text-amber-400" />
-              <span>{showApiKeyInput ? 'Hide API Key Settings' : 'Configure / Test Gemini API Key'}</span>
+              <span>{showApiKeyInput ? 'Hide AI Connection Settings' : 'Test / Configure AI Connection'}</span>
             </button>
 
             <span className="text-[11px] text-blue-300/60">
@@ -614,7 +658,7 @@ The CPU (Central Processing Unit) is the computer's brain. It executes instructi
             <div className="mt-2 flex flex-col gap-2 p-3.5 bg-black/50 rounded-xl border border-amber-500/40 animate-fade-in">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-bold text-amber-300 uppercase tracking-wide">
-                  Gemini API Key (Google AI Studio)
+                  AI Connection (Vertex AI via GOOGLE_CREDENTIALS or Gemini API Key)
                 </span>
                 <a
                   href="https://aistudio.google.com/apikey"
@@ -630,7 +674,7 @@ The CPU (Central Processing Unit) is the computer's brain. It executes instructi
                   type="password"
                   value={apiKey}
                   onChange={(e) => handleApiKeyChange(e.target.value)}
-                  placeholder="Paste your personal Gemini API key here (persists in your browser)"
+                  placeholder="Optional: leave blank to use server GOOGLE_CREDENTIALS, or paste a personal API key"
                   className="flex-1 w-full px-3.5 py-2 rounded-xl bg-black/80 border border-amber-500/40 text-amber-200 placeholder-slate-500 text-xs focus:outline-none font-mono"
                 />
                 <button
@@ -640,11 +684,11 @@ The CPU (Central Processing Unit) is the computer's brain. It executes instructi
                   className="px-4 py-2 rounded-xl bg-blue-900/80 hover:bg-blue-800 text-blue-200 text-xs font-bold border border-blue-400/40 flex items-center gap-1.5 shrink-0"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${testingKey ? 'animate-spin' : ''}`} />
-                  <span>Test Key</span>
+                  <span>Test Connection</span>
                 </button>
               </div>
               <p className="text-[10px] text-blue-200/70">
-                Your key is stored securely in your browser and used directly for parallel AI clue generation with authentic Irish translations.
+                Leave blank to use server-side Vertex AI credentials (GOOGLE_CREDENTIALS + GOOGLE_CLOUD_PROJECT), or paste a personal Gemini API key to override in your browser.
               </p>
 
               {keyTestStatus && (
