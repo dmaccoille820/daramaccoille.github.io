@@ -375,7 +375,7 @@ export function formatAIError(error: unknown): {
       category: 'timeout',
     };
   }
-  if (raw.includes('JSON Parse Error')) {
+  if (raw.includes('JSON Parse Error') || raw.includes('MAX_TOKENS')) {
     return {
       message: raw,
       statusCode: 502,
@@ -426,6 +426,10 @@ export const jeopardyRoundSchema = {
   required: ['roundNumber', 'name_en', 'name_ga', 'categories'],
 };
 
+function supportsThinkingBudget(modelName: string): boolean {
+  return modelName.startsWith('gemini-2.5-');
+}
+
 /**
  * Generates structured JSON for a single Jeopardy round using @google/genai with model fallback & retry backoff.
  */
@@ -435,16 +439,16 @@ export async function generateStructuredRoundJson(
   roundIndex: number,
   onProgress?: (stage: string) => void
 ): Promise<Record<string, unknown>> {
-  const PER_CALL_TIMEOUT_MS = 25000;
+  const PER_CALL_TIMEOUT_MS = 28000;
   let lastError: unknown = null;
 
   for (const modelName of PRIMARY_AI_MODELS) {
     try {
-      const response = await callWithRetry(async () => {
+      return await callWithRetry(async () => {
         console.log(`[AI Service] Round ${roundIndex + 1} — calling ${modelName}`);
         onProgress?.(`Round ${roundIndex + 1}: contacting ${modelName}...`);
 
-        return await Promise.race([
+        const response = await Promise.race([
           ai.models.generateContent({
             model: modelName,
             contents: prompt,
@@ -452,48 +456,56 @@ export async function generateStructuredRoundJson(
               temperature: 0.25,
               responseMimeType: 'application/json',
               responseSchema: jeopardyRoundSchema,
-              maxOutputTokens: 4096,
+              maxOutputTokens: 16384,
+              // Disable thinking on 2.5 models so thinking tokens don't eat into output tokens or Vercel timeout
+              ...(supportsThinkingBudget(modelName)
+                ? { thinkingConfig: { thinkingBudget: 0 } }
+                : {}),
             },
           }),
           new Promise<never>((_, reject) =>
             setTimeout(
-              () => reject(new Error(`Round ${roundIndex + 1} timed out after 25s on ${modelName}`)),
+              () => reject(new Error(`Round ${roundIndex + 1} timed out after 28s on ${modelName}`)),
               PER_CALL_TIMEOUT_MS
             )
           ),
         ]);
+
+        const finishReason = response.candidates?.[0]?.finishReason;
+        const text = response.text?.trim();
+        if (!text) {
+          throw new Error(
+            `Empty response returned from ${modelName} for round ${roundIndex + 1} (finishReason: ${finishReason || 'unknown'}).`
+          );
+        }
+
+        const cleanJson = cleanJsonResponse(text);
+        try {
+          return JSON.parse(cleanJson) as Record<string, unknown>;
+        } catch (parseErr) {
+          throw new Error(
+            `JSON Parse Error on ${modelName} (finishReason: ${finishReason || 'unknown'}, length: ${cleanJson.length}): ${(parseErr as Error).message}`
+          );
+        }
       }, 2);
-
-      const text = response.text?.trim();
-      if (!text) {
-        throw new Error(`Empty response returned from ${modelName} for round ${roundIndex + 1}.`);
-      }
-
-      const cleanJson = cleanJsonResponse(text);
-      try {
-        return JSON.parse(cleanJson) as Record<string, unknown>;
-      } catch (parseErr) {
-        throw new Error(
-          `JSON Parse Error on ${modelName}: ${(parseErr as Error).message}`
-        );
-      }
     } catch (err) {
       lastError = err;
+      const msg = getErrorString(err);
       console.warn(
         `[AI Service] Round ${roundIndex + 1} failed on ${modelName}:`,
-        getErrorString(err)
+        msg
       );
 
       if (isAuthOrConfigError(err)) {
         throw err;
       }
 
-      if (isModelNotFoundError(err)) {
-        continue;
-      }
-
-      // If retries were exhausted for rate-limit/timeout, try next fallback model if available
-      if (isRetryableAIError(err)) {
+      if (
+        isModelNotFoundError(err) ||
+        isRetryableAIError(err) ||
+        msg.includes('JSON Parse Error') ||
+        msg.includes('Empty response')
+      ) {
         continue;
       }
 
@@ -550,7 +562,8 @@ export async function checkAIConnection(customApiKey?: string): Promise<AIConnec
             contents: 'Reply with OK',
             config: {
               temperature: 0,
-              maxOutputTokens: 8,
+              maxOutputTokens: 32,
+              thinkingConfig: { thinkingBudget: 0 },
             },
           }),
         1,
